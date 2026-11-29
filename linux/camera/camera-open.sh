@@ -11,8 +11,10 @@
 # webcam "does not work" the app itself is the last place the fault is. It
 # checks that the app is installed, that there is a graphical session to put
 # the window on, that a capture node exists and is readable by this user,
-# and that the camera portal is on the session bus - then reports which of
-# those failed rather than leaving a window showing black.
+# and that the desktop portal is on the session bus and offers its Camera
+# interface - then reports which of those failed rather than leaving a window
+# showing black. And it checks the launch itself: the pid printed belongs to
+# an app that stayed up, or to the instance it handed the activation to.
 #
 # The one check worth knowing about: this laptop's webcam presents two
 # capture nodes, the colour camera and the infrared face-recognition sensor,
@@ -65,10 +67,12 @@ Output:
     ffmpeg -i "\$($PROG -l -q | head -1)" ...   # just the device path
 
 Exit codes:
-  0 ok   1 app or session missing   2 bad usage   3 no camera found
+  0 ok   1 app or session missing, or the app exited at once
+  2 bad usage   3 no camera found
 
 Environment:
-  CAMERA_APPS, CAMERA_APP_ID, CAMERA_SYSFS_V4L, CAMERA_DEV_DIR
+  CAMERA_APPS, CAMERA_APP_ID, CAMERA_SYSFS_V4L, CAMERA_DEV_DIR,
+  CAMERA_PROBE_TIMEOUT, CAMERA_START_GRACE
 EOF
 }
 
@@ -89,19 +93,32 @@ ranked_capture_nodes() {
             *)       rank=2 ;;
         esac
         printf '%s%s%s\n' "$rank" "$DEVICES_FS" "$record"
-    done < <(camera_capture_nodes) | sort -n -k1,1 | cut -d"$DEVICES_FS" -f2-
+    done < <(camera_capture_nodes) | sort -s -n -k1,1 | cut -d"$DEVICES_FS" -f2-
+    # -s keeps camera_capture_nodes' interface order among equal ranks, so
+    # of two unmeasured nodes on one unit the primary stream stays first.
 }
 
 # One line per capture node on stderr, so --list keeps stdout machine-readable.
+#
+# A node whose formats were not read is labelled by its place on the unit,
+# and labelled as a guess: the first stream of a serial is most likely the
+# colour camera, a later one most likely the infrared sensor. The kind field
+# itself stays "unknown" for both - see camera_node_kind.
 describe_nodes() {
-    local node kind name _serial _path label inferred=0
-    while IFS=$DEVICES_FS read -r node kind name _serial _path; do
+    local node kind name serial _path label inferred=0
+    local -A seen=()
+    while IFS=$DEVICES_FS read -r node kind name serial _path; do
         case $kind in
             colour)  label='colour camera' ;;
             ir)      label='infrared sensor (greyscale; not the camera you want)' ;;
-            *)       label='colour camera, most likely - first stream on this unit'
-                     inferred=1 ;;
+            *)       inferred=1
+                     if [[ -n $serial && -n ${seen[$serial]:-} ]]; then
+                         label='infrared sensor, most likely - a later stream on the same unit'
+                     else
+                         label='colour camera, most likely - first stream on this unit'
+                     fi ;;
         esac
+        [[ -n $serial ]] && seen[$serial]=1
         info "  $node  $label${name:+  [$name]}"
     done < <(ranked_capture_nodes)
     (( inferred )) && info \
@@ -126,20 +143,76 @@ diagnose_no_camera() {
     fi
 }
 
-main() {
-    local -a app=()
-    local node primary='' pid
+# How long a freshly launched app must stay up to count as started.
+CAMERA_START_GRACE=${CAMERA_START_GRACE:-1}
 
-    if ! mapfile -t app < <(camera_app_argv) || (( ${#app[@]} == 0 )); then
-        die -"$EX_FAIL" \
-            "$CAMERA_APP_NAME not found; install it with: sudo apt install gnome-snapshot"
+# Launch the app detached and report the pid of the app that is now
+# running, or die saying why there is none.
+#
+# Starting a process is not the same as the app coming up, so the launch is
+# watched for a moment before anything is reported. Three outcomes are
+# possible and each is checked rather than assumed:
+#   - the process is still up: it is the app (or, for the flatpak, the
+#     sandbox around it, whose child-pid is looked up and reported instead);
+#   - it exited 0 while an instance was already running: GNOME Camera is a
+#     single-instance app, so it handed the activation over and the existing
+#     instance raised its window - that pid is the one to report;
+#   - it exited otherwise: the launch failed, whatever the shell said.
+launch_detached() {
+    local -a launch=("$@") before=() after=()
+    local pid rc=0 waited
+
+    mapfile -t before < <(camera_app_pids "${launch[0]}")
+
+    if have setsid; then
+        # A new session, so closing the terminal leaves the window up. In a
+        # non-interactive shell the background job is no group leader, so
+        # setsid execs in place and $! is the app itself, not a wrapper.
+        launch=(setsid "${launch[@]}")
+    else
+        warn "setsid not found; closing this terminal may close the window"
     fi
+    debug "$(quote_cmd "${launch[@]}")"
+    "${launch[@]}" >/dev/null 2>&1 &
+    pid=$!
+
+    for (( waited = 0; waited < CAMERA_START_GRACE * 10; waited++ )); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+    done
+
+    if kill -0 "$pid" 2>/dev/null; then
+        mapfile -t after < <(camera_app_pids "$1")
+        if [[ ${1##*/} == flatpak ]] && (( ${#after[@]} )); then
+            pid=${after[-1]}
+        fi
+        ok "opened $CAMERA_APP_NAME (pid $pid)"
+        printf '%s\n' "$pid"
+        return 0
+    fi
+
+    wait "$pid" || rc=$?
+    mapfile -t after < <(camera_app_pids "$1")
+    if (( rc == 0 && ${#after[@]} )); then
+        ok "raised the $CAMERA_APP_NAME window already open (pid ${after[0]})"
+        printf '%s\n' "${after[0]}"
+        return 0
+    fi
+    (( ${#before[@]} )) && info "an instance was running before the launch (pid ${before[0]})"
+    die -"$EX_FAIL" "$CAMERA_APP_NAME exited at once (status $rc); run with --wait to see why"
+}
+
+main() {
+    local -a app=() running=()
+    local node primary='' portal=0
 
     if ! camera_any_capture_node; then
         diagnose_no_camera
         die -"$EX_NODEV" "no camera found"
     fi
 
+    # Listing needs no app: it is how to find the node for ffmpeg on a host
+    # that has no GNOME Camera at all.
     if (( LIST )); then
         info "capture nodes:"
         describe_nodes
@@ -147,6 +220,11 @@ main() {
             printf '%s\n' "$node"
         done < <(ranked_capture_nodes)
         return 0
+    fi
+
+    if ! mapfile -t app < <(camera_app_argv) || (( ${#app[@]} == 0 )); then
+        die -"$EX_FAIL" \
+            "$CAMERA_APP_NAME not found; install it with: sudo apt install gnome-snapshot"
     fi
 
     if primary=$(camera_primary_node); then
@@ -164,12 +242,17 @@ main() {
     camera_display_available || die -"$EX_FAIL" \
         "no graphical session (DISPLAY and WAYLAND_DISPLAY are both unset)"
 
-    camera_portal_available || warn \
-        "the desktop portal is not on the session bus; $CAMERA_APP_NAME reaches the
-         camera only through it, so install xdg-desktop-portal if it shows nothing"
+    camera_portal_status || portal=$?
+    case $portal in
+        1) warn "the desktop portal is not on the session bus; $CAMERA_APP_NAME reaches the
+         camera only through it, so install xdg-desktop-portal if it shows nothing" ;;
+        2) warn "the desktop portal offers no Camera interface, which $CAMERA_APP_NAME
+         needs; the portal backend for this desktop may lack camera support" ;;
+    esac
 
-    if pgrep -x "${app[0]##*/}" >/dev/null 2>&1; then
-        info "$CAMERA_APP_NAME is already running; this will raise its window"
+    mapfile -t running < <(camera_app_pids "${app[0]}")
+    if (( ${#running[@]} )); then
+        info "$CAMERA_APP_NAME is already running (pid ${running[0]}); this will raise its window"
     fi
 
     info "app       $(quote_cmd "${app[@]}")"
@@ -186,12 +269,7 @@ main() {
         exec "${app[@]}"
     fi
 
-    # Detached: a new session, so closing the terminal leaves the window up.
-    debug "$(quote_cmd setsid "${app[@]}")"
-    setsid "${app[@]}" >/dev/null 2>&1 &
-    pid=$!
-    ok "opened $CAMERA_APP_NAME (pid $pid)"
-    printf '%s\n' "$pid"
+    launch_detached "${app[@]}"
 }
 
 while (( $# )); do

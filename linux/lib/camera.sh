@@ -36,13 +36,15 @@
 # udev property distinguishes it; the two differ only in the pixel formats
 # they enumerate, which needs a VIDIOC_ENUM_FMT ioctl that bash cannot make.
 # So camera_node_kind asks v4l2-ctl (package v4l-utils) when it is
-# installed, and otherwise
-# falls back on the USB interface number: both nodes share one serial, the
-# colour camera sits on the lower interface (here :1.0 against :1.2) because
-# UVC puts the primary stream first. That ordering held on this hardware and
-# is the usual UVC layout, but it is an inference rather than a reading -
-# the kind field says "colour" or "ir" when it was measured and "unknown"
-# when it was guessed, so callers can tell the two apart.
+# installed, and otherwise reports "unknown": the kind field says "colour"
+# or "ir" only when the formats were measured, never when they were guessed.
+#
+# What is left without v4l2-ctl is order. Both nodes share one serial, and
+# the colour camera sits on the lower USB interface (here :1.0 against
+# :1.2) because UVC puts the primary stream first. camera_capture_nodes
+# emits its records in that order, so "the first unknown node" is the best
+# guess at the colour camera - but that is a caller's inference to make and
+# to label as one, not a kind this library claims to have read.
 #
 # None of this reaches GNOME Camera, which takes no device argument: it gets
 # its camera list from PipeWire through the org.freedesktop.portal.Camera
@@ -93,49 +95,65 @@ camera_video_nodes() {
     done
 }
 
+# Seconds a format probe may take. A driver that stalls in VIDIOC_ENUM_FMT
+# would otherwise stall every caller that classifies nodes.
+CAMERA_PROBE_TIMEOUT=${CAMERA_PROBE_TIMEOUT:-3}
+
 # The pixel formats a node enumerates, space separated, upper case fourccs.
-# Empty when v4l2-ctl is not installed - bash cannot make the ioctl itself.
+# Returns 1 when they could not be read - v4l2-ctl missing, failing or timing
+# out - since bash cannot make the ioctl itself. Empty output with status 0
+# is a real reading: the node enumerates no capture format.
 camera_node_formats() {
     local node=$1 out
+    local -a probe=(v4l2-ctl --device "$node" --list-formats)
     have v4l2-ctl || return 1
-    out=$(v4l2-ctl --device "$node" --list-formats 2>/dev/null) || return 1
+    have timeout && probe=(timeout "$CAMERA_PROBE_TIMEOUT" "${probe[@]}")
+    out=$("${probe[@]}" 2>/dev/null) || return 1
     printf '%s\n' "$out" | sed -n "s/.*'\\([A-Za-z0-9]\\{4\\}\\)'.*/\\1/p" | tr '\n' ' '
 }
 
 # "colour", "ir" or "unknown" for one capture node.
 #
-# Measured when v4l2-ctl is installed: a node offering only GREY is the
-# infrared sensor. Inferred otherwise, from the USB interface order within
-# one serial - hence "unknown" rather than a confident answer.
+# Measured, never inferred: a node offering only GREY is the infrared
+# sensor and anything else with formats is colour. When the formats cannot
+# be read the answer is "unknown" - an earlier version guessed "ir" for
+# every capture node after the first on a unit, which is a claim about the
+# formats made without reading them.
 camera_node_kind() {
-    local node=$1 serial=$2 devpath=$3 fmts first_path c s p
-    if fmts=$(camera_node_formats "$node"); then
-        fmts=${fmts% }
-        [[ -z $fmts ]] && { printf 'unknown'; return 0; }
-        # Greyscale as the ONLY format is the infrared sensor; greyscale
-        # among several is just one mode of a colour camera.
-        case ${fmts// /} in
-            GREY|Y800) printf 'ir'; return 0 ;;
-        esac
-        printf 'colour'
+    local node=$1 fmts
+    if ! fmts=$(camera_node_formats "$node"); then
+        printf 'unknown'
         return 0
     fi
-    # No ioctl available. Within one serial the colour camera is on the
-    # lower USB interface, so only the first capture node can be colour.
-    #
-    # camera_video_nodes prints FIVE fields and every one of them has to be
-    # read: with four variables the last swallows the rest, which put the
-    # device name where the serial belongs, matched nothing, and labelled
-    # the colour camera an infrared sensor on a host where it is fine.
-    [[ -n $serial && -n $devpath ]] || { printf 'unknown'; return 0; }
-    first_path=''
-    while IFS=$DEVICES_FS read -r _ c _ s p; do
-        [[ $c == *capture* ]] || continue
-        [[ $s == "$serial" ]] || continue
-        first_path=$p
-        break
-    done < <(camera_video_nodes)
-    [[ $first_path == "$devpath" ]] && printf 'unknown' || printf 'ir'
+    fmts=${fmts% }
+    [[ -z $fmts ]] && { printf 'unknown'; return 0; }
+    # Greyscale as the ONLY format is the infrared sensor; greyscale
+    # among several is just one mode of a colour camera.
+    case ${fmts// /} in
+        GREY|Y800) printf 'ir' ;;
+        *)         printf 'colour' ;;
+    esac
+}
+
+# True when a node udev could not describe is still a capture candidate.
+#
+# Without udevadm the capability string is missing, and accepting every
+# character device lets a UVC metadata node through to ffmpeg. Two other
+# readings separate them. sysfs numbers the nodes of one stream by "index":
+# the capture node is 0 and its metadata node 1 - measured on both streams of
+# this webcam. And v4l2-ctl, when present, shows a metadata node enumerating
+# no capture format at all.
+camera_node_may_capture() {
+    local node=$1 dir=$2 index fmts
+    [[ -c $node ]] || return 1
+    if [[ -r $dir/index ]]; then
+        IFS= read -r index < "$dir/index" || index=''
+        [[ -z $index || $index == 0 ]] || return 1
+    fi
+    if fmts=$(camera_node_formats "$node"); then
+        [[ -n ${fmts// /} ]] || return 1
+    fi
+    return 0
 }
 
 # Print one record per real capture node, infrared included:
@@ -143,19 +161,22 @@ camera_node_kind() {
 #   node<FS>kind<FS>name<FS>serial<FS>devpath
 #
 # kind is "colour", "ir" or "unknown"; see camera_node_kind.
+#
+# Records come out in USB interface order (by ID_PATH, then by node number
+# compared as a version, so video2 precedes video10). Within one unit that
+# puts the primary stream first, which is the only basis left for choosing
+# between nodes whose kind could not be measured.
 camera_capture_nodes() {
     local node caps name serial devpath kind fs=$DEVICES_FS
     while IFS=$DEVICES_FS read -r node caps name serial devpath; do
         if [[ -n $caps ]]; then
             [[ $caps == *capture* ]] || continue
         else
-            # udevadm unavailable: every node is a candidate, and a
-            # character device is the most that can be checked here.
-            [[ -c $node ]] || continue
+            camera_node_may_capture "$node" "$CAMERA_SYSFS_V4L/${node##*/}" || continue
         fi
-        kind=$(camera_node_kind "$node" "$serial" "$devpath")
+        kind=$(camera_node_kind "$node")
         printf '%s\n' "$node$fs$kind$fs$name$fs$serial$fs$devpath"
-    done < <(camera_video_nodes)
+    done < <(camera_video_nodes) | sort -t"$fs" -k5,5 -k1,1V
 }
 
 # The node a human means: the first capture node that is not the infrared
@@ -204,16 +225,57 @@ camera_app_argv() {
     return 1
 }
 
-# True when the camera portal is on the session bus. GNOME Camera reaches
-# the camera only through org.freedesktop.portal.Camera, so a missing
-# portal is a real failure and not the camera's fault.
-camera_portal_available() {
+# The pids of a running GNOME Camera, one per line; nothing when none runs.
+#
+# Matched on what the app is, never on how it was launched. For the flatpak
+# the launcher binary is "flatpak", which every other flatpak app shares, so
+# the instance is asked of flatpak itself by application id; its child-pid
+# is the app inside the sandbox rather than the bwrap wrapper around it.
+camera_app_pids() {
+    local launcher=$1 app
+    if [[ ${launcher##*/} == flatpak ]]; then
+        have flatpak || return 0
+        flatpak ps --columns=application,child-pid 2>/dev/null |
+            while read -r app pid; do
+                [[ $app == "$CAMERA_APP_ID" && $pid =~ ^[0-9]+$ ]] && printf '%s\n' "$pid"
+            done
+        return 0
+    fi
+    pgrep -x -- "${launcher##*/}" 2>/dev/null || true
+}
+
+# The applications streaming video through PipeWire right now, one name per
+# line - who to close when PipeWire is what holds a node. Read from the
+# Streams block of the Video section of `wpctl status`, where each client
+# is a numbered line (`87. org.gnome.Snapshot`) above its indented ports.
+camera_pipewire_video_clients() {
+    have wpctl || return 0
+    wpctl status 2>/dev/null | awk '
+        /^[^ ]/            { video = ($1 == "Video") ; streams = 0; next }
+        video && /Streams:/ { streams = 1; next }
+        video && streams && /^ +[0-9]+\. / {
+            # a client sits one level shallower than the ports under it
+            match($0, /^ +/)
+            if (!depth || RLENGTH <= depth) { depth = RLENGTH; print $2 }
+        }'
+}
+
+# Whether GNOME Camera can reach the camera through the portal:
+#   0  the portal is on the session bus and offers the Camera interface
+#   1  no portal on the session bus at all
+#   2  a portal, but no org.freedesktop.portal.Camera in it
+#
+# Owning the bus name is not enough: a portal built or configured without
+# its camera backend answers to its name and still cannot hand out a
+# camera. Introspection lists the interfaces actually offered, and it
+# activates the portal if the bus knows how, which is what the app would do.
+camera_portal_status() {
+    local out
     have gdbus || return 0   # cannot tell; do not claim a fault
-    gdbus call --session \
-        --dest org.freedesktop.DBus \
-        --object-path /org/freedesktop/DBus \
-        --method org.freedesktop.DBus.NameHasOwner \
-        org.freedesktop.portal.Desktop 2>/dev/null | grep -q true
+    out=$(gdbus introspect --session \
+            --dest org.freedesktop.portal.Desktop \
+            --object-path /org/freedesktop/portal/desktop 2>/dev/null) || return 1
+    [[ $out == *"interface org.freedesktop.portal.Camera "* ]] || return 2
 }
 
 # True when this user may open the video nodes at all. Permission is by

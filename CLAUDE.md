@@ -69,6 +69,9 @@ plugged in. Override the seam, and put stub `lsblk`, `udevadm`, `udisksctl`,
 | `CAMERA_SYSFS_V4L` | `/sys/class/video4linux` |
 | `CAMERA_DEV_DIR` | `/dev`, where the `video*` nodes are looked for |
 | `CAMERA_APPS`, `CAMERA_APP_ID` | the binaries tried, and the flatpak id |
+| `CAMERA_PROBE_TIMEOUT` | seconds a `v4l2-ctl` format probe may take |
+| `CAMERA_START_GRACE` | seconds a launched app must stay up to count as started |
+| `PRINTER_HTTP_MAX_BYTES` | the cap on an HTTP reply, applied after decompression |
 | `AUDIO_PROC_ASOUND` | `/proc/asound`, whose `pcm` lists the capture devices |
 | `AUDIO_PULSE_SOCKET` | the PulseAudio socket whose clients are counted |
 | `AUDIO_PULSE_SERVERS` | the sound-server process names looked for |
@@ -141,7 +144,11 @@ Three layers, each entry script being a thin argument parser over the libraries:
   from PipeWire through the `org.freedesktop.portal.Camera` portal), so the
   script cannot aim it at a node; what it does instead is tell the failures
   apart — app missing, no graphical session, no capture node, node not
-  readable by this user, portal absent — and print the app's pid on stdout.
+  readable by this user, portal absent or without its Camera interface — and
+  print the app's pid on stdout. That pid is checked, not assumed: the launch
+  is watched for a moment, a launch that exits at once is a failure, and one
+  that hands over to an instance already open reports that instance's pid.
+  `--list` needs no app installed.
   Detached by default, since closing the terminal should not take the window
   with it; `--wait` keeps it in the foreground.
 - `linux/camera/camera-record.sh` — records straight to a file with ffmpeg,
@@ -252,18 +259,25 @@ Two separate traps live in that table, and both have bitten this code:
   stream for per-frame metadata; opening it yields no image. udev labels
   them — `ID_V4L_CAPABILITIES` is `:capture:` for a real capture node and a
   bare `:` for metadata — which is what `camera_capture_nodes` filters on.
-  The numbering interleaves, so "the lowest `/dev/video*`" is right here only
-  by luck and `video1` is wrong on every such webcam.
+  Without udev, sysfs still tells them apart: each stream's capture node has
+  `index` 0 and its metadata node `index` 1, which `camera_node_may_capture`
+  reads. The numbering interleaves, so "the lowest `/dev/video*`" is right
+  here only by luck and `video1` is wrong on every such webcam.
 - **The infrared sensor is a capture node too**, correctly so, and *no udev
   property tells it from the colour camera*. It is the face-recognition
   camera, it offers `GREY` and nothing else, and software that opens it shows
   a dim grey picture indistinguishable from broken hardware. The two differ
   only in the pixel formats they enumerate, which takes a `VIDIOC_ENUM_FMT`
   ioctl bash cannot make. So `camera_node_kind` asks `v4l2-ctl` (package
-  `v4l-utils`) when it is installed and reports `colour` or `ir`; without it,
-  it falls back on USB interface order within one serial (`:1.0` before
-  `:1.2`) and reports `unknown` rather than claiming a reading it did not
-  take. Callers can therefore tell a measurement from an inference.
+  `v4l-utils`, bounded by a timeout) when it is installed and reports
+  `colour` or `ir`; without it, every capture node is `unknown`. Callers can
+  therefore tell a measurement from an inference. What is left to infer from
+  is USB interface order — the primary stream comes first (`:1.0` before
+  `:1.2`) — so `camera_capture_nodes` emits records in that order, and
+  `camera-open.sh --list` labels the first unmeasured node of a unit "colour
+  camera, most likely" and later ones "infrared sensor, most likely". The
+  kind field itself never says `ir` on that basis: an earlier version did,
+  which was a claim about the formats made without reading them.
 
 Preference across the three kinds is `colour`, then `unknown`, then `ir`, and
 it **cannot** be a sort on the kind field: `ir` sorts before `unknown`
@@ -282,11 +296,15 @@ depends on:
   Beware measuring this through a pipeline: `tail`'s status reads 0 and
   `timeout`'s reads 124, so it takes `timeout --preserve-status` or a direct
   signal to see ffmpeg's own code.
-- **GNOME Camera being open does not hold `/dev/video0`.** It streams through
-  PipeWire, so `fuser` reports no holder and a concurrent ffmpeg capture
-  succeeds — verified with both running at once. The `EX_BUSY` check in
-  `camera-record.sh` therefore fires only for a genuine second reader of the
-  node, not for the GUI.
+- **While GNOME Camera shows a picture, PipeWire holds `/dev/video0`**, and a
+  second capture fails with "Device or resource busy" — measured with both
+  running, and with raw ffmpeg as well as `camera-record.sh`. So the holder
+  `fuser` names is `pipewire`, which is not the thing to stop;
+  `camera-record.sh` names the app streaming through it instead
+  (`camera_pipewire_video_clients`, from `wpctl status`) and exits `EX_BUSY`.
+  Idle, nothing holds the node. This file once said the opposite, on the
+  evidence of the broken `fuser --` call described under the conventions
+  below, which could not have seen any holder at all.
 
 ### A browser that sees no microphone on a host that has one
 
@@ -355,6 +373,16 @@ stopped; a stub `ps` that answers a large `etimes` for its pid exercises the
   degrade with an explanation rather than failing — `udisksctl`, `gio`,
   `fusermount3`, `fuser`/`lsof` and the MTP helpers are all treated this way.
 - Unmount paths always `sync_disks` first.
+- **Never pass `--` to `fuser`.** psmisc's `fuser` (23.7 here) does not take it
+  as the end of options: it prints its usage and exits 1, which a caller
+  reads as "nothing holds this". Every `fuser` call in the suite was broken
+  that way and reported no holder for anything, which went unnoticed because
+  "no holder" is also the usual answer. Use `fuser_path` from `common.sh`,
+  which defuses a leading dash with `./` instead.
+- **A command that refuses must also fail.** ffmpeg's `-n` (never overwrite)
+  exits 0 when it finds the file already there and writes nothing, so a
+  caller checking the exit status reports a recording that was never made.
+  Check the effect, not only the status.
 
 ### Adding another device
 

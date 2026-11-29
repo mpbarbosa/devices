@@ -19,7 +19,12 @@
 #
 # It refuses to overwrite. ffmpeg would ask, or clobber the file outright
 # with -y; a recording is not reproducible, so an existing file is an error
-# here until --force says otherwise.
+# here until --force says otherwise. The refusal is atomic: the name is
+# claimed with O_EXCL (bash's noclobber) before ffmpeg starts, so a second
+# recording aimed at the same path loses the claim instead of overwriting
+# the first. ffmpeg's own -n is no substitute - measured with 8.0.1, when it
+# finds the file already there it writes nothing and still exits 0, which
+# would be reported here as a recording made.
 #
 # And it reports the stop honestly. Measured with ffmpeg 8.0.1 on this host:
 # interrupting a capture with Ctrl-C (SIGINT) finalises the file properly -
@@ -53,7 +58,8 @@ PROG=${0##*/}
 
 DEVICE=''
 OUTPUT=''
-DURATION=0
+DURATION=0          # 0: no limit, run until stopped
+DURATION_SET=0      # whether --duration was given, so 0 there is refused
 FORCE=0
 AUDIO=1
 
@@ -107,7 +113,8 @@ Output:
 
 Exit codes:
   0 ok   1 ffmpeg missing or output exists   2 bad usage   3 no camera
-  4 the camera is in use by something else
+  4 the camera is in use by something else (told apart only with fuser;
+    without it a busy camera is an ordinary ffmpeg failure, exit 1)
 
 Environment:
   CAMERA_RECORD_DIR, CAMERA_RECORD_SIZE, CAMERA_RECORD_FPS,
@@ -151,16 +158,54 @@ resolve_device() {
 
 # Another process streaming from the node makes v4l2 refuse the open, and
 # ffmpeg's own message for that is just "Device or resource busy". Measured
-# on this host: GNOME Camera being open does NOT hold the node, because it
-# goes through PipeWire, so this fires only for a real second reader.
+# on this host: while GNOME Camera shows a picture, PipeWire holds the node
+# and a second capture fails with exactly that - so the holder reported is
+# often pipewire, which is not the thing to stop. The app streaming through
+# it is, and that is named instead.
+#
+# (An earlier version of this comment said the opposite. Its evidence was a
+# `fuser --` call, which psmisc's fuser rejects outright, so it found no
+# holder for anything; see fuser_path in lib/common.sh.)
+#
+# Without fuser there is no way to see another reader, so a busy camera then
+# surfaces only as ffmpeg's failure; that is said up front rather than left
+# for the exit code to misreport. The check runs again after ffmpeg fails,
+# which catches a reader that opened the node in between.
 check_not_busy() {
     local node=$1 holders
-    have fuser || return 0
-    holders=$(fuser -- "$node" 2>/dev/null) || return 0
+    if ! have fuser; then
+        debug "fuser not found; cannot tell whether $node is in use"
+        return 0
+    fi
+    holders=$(fuser "$(fuser_path "$node")" 2>/dev/null) || return 0
     [[ -n ${holders// /} ]] || return 0
-    warn "$node is open by pid(s):${holders}"
-    report_blockers "$node"
+    local pid comm via_pipewire=0 apps
+    for pid in $holders; do
+        pid=${pid//[^0-9]/}
+        [[ -n $pid ]] || continue
+        comm=$(cat "/proc/$pid/comm" 2>/dev/null) || comm='?'
+        warn "$node is open by pid $pid ($comm)"
+        [[ $comm == pipewire* ]] && via_pipewire=1
+    done
+    if (( via_pipewire )); then
+        apps=$(camera_pipewire_video_clients | paste -sd, - | sed 's/,/, /g')
+        info "PipeWire holds it for: ${apps:-an app showing the camera}"
+        die -"$EX_BUSY" "the camera is in use; close ${apps:-that app} (a camera app, or a browser in a call) and record again"
+    fi
     die -"$EX_BUSY" "the camera is in use; stop the other reader first"
+}
+
+# The output path this run claimed, so a failed run can give it back.
+CLAIMED=''
+
+# Remove the claimed file, but only while it is still the empty placeholder:
+# anything with bytes in it is a recording, and is never deleted here. Runs
+# on EXIT, so every way out of a failed run - die, ffmpeg's failure, a
+# signal - leaves no empty file behind to block the next attempt.
+release_claim() {
+    [[ -n $CLAIMED && -f $CLAIMED && ! -s $CLAIMED ]] && rm -f -- "$CLAIMED"
+    CLAIMED=''
+    return 0
 }
 
 check_audio() {
@@ -198,6 +243,17 @@ main() {
     dir=${out%/*}
     [[ -d $dir ]] || run mkdir -p -- "$dir"
 
+    # Claim the name. The -e test above gives the friendly message; this is
+    # the one that cannot race, because noclobber opens with O_EXCL. ffmpeg
+    # then gets -y to write into the empty file this run owns.
+    if ! (( FORCE )) && ! (( DRY_RUN )); then
+        if ! (set -C; : > "$out") 2>/dev/null; then
+            die -"$EX_FAIL" "refusing to overwrite $out, which appeared just now (pass --force to replace it)"
+        fi
+        CLAIMED=$out
+        trap release_claim EXIT
+    fi
+
     cmd=(ffmpeg -hide_banner -loglevel warning
          -f v4l2 -framerate "$FPS" -video_size "$SIZE" -i "$node")
     (( AUDIO )) && cmd+=(-f pulse -i "$AUDIO_SOURCE")
@@ -224,6 +280,7 @@ main() {
         if (( DURATION == 0 )) && { (( rc == 255 )) || (( rc == 130 )); }; then
             info "stopped"
         else
+            check_not_busy "$node"
             die -"$EX_FAIL" "ffmpeg failed (exit $rc)"
         fi
     fi
@@ -250,7 +307,7 @@ while (( $# )); do
     case $1 in
         -d|--device)    DEVICE=${2:?--device needs a node}; shift 2 ;;
         -o|--output)    OUTPUT=${2:?--output needs a path}; shift 2 ;;
-        -t|--duration)  DURATION=${2:?--duration needs seconds}; shift 2 ;;
+        -t|--duration)  DURATION=${2:?--duration needs seconds}; DURATION_SET=1; shift 2 ;;
         -s|--size)      SIZE=${2:?--size needs WxH}; shift 2 ;;
         -r|--framerate) FPS=${2:?--framerate needs a number}; shift 2 ;;
         -a|--audio)     AUDIO_SOURCE=${2:?--audio needs a source}; AUDIO=1; shift 2 ;;
@@ -267,8 +324,26 @@ done
 
 (( $# == 0 )) || { usage; die -"$EX_USAGE" "unexpected argument: $1"; }
 
-[[ $DURATION =~ ^[0-9]+$ ]] || die -"$EX_USAGE" "--duration needs whole seconds, got '$DURATION'"
-[[ $FPS =~ ^[0-9]+$ ]] || die -"$EX_USAGE" "--framerate needs a number, got '$FPS'"
-[[ $SIZE =~ ^[0-9]+x[0-9]+$ ]] || die -"$EX_USAGE" "--size needs WxH, got '$SIZE'"
+# Every number is read as decimal (10#) before arithmetic sees it: bash takes
+# a leading zero as octal, so "08" is an error and "010" is eight. And none
+# may be zero - DURATION=0 is this script's own "no limit", so a --duration 0
+# would silently mean "forever", and a zero rate or size only fails later,
+# inside ffmpeg.
+positive() {
+    local what=$1 value=$2
+    if ! { [[ $value =~ ^[0-9]+$ ]] && (( 10#$value > 0 )); }; then
+        die -"$EX_USAGE" "$what needs a whole number above zero, got '$value'"
+    fi
+    printf '%d' "$(( 10#$value ))"
+}
+#
+# Each value gets an assignment of its own: in a="$(x)$(y)" only the last
+# substitution's status counts, so a failing first one would be ignored.
+(( DURATION_SET )) && DURATION=$(positive --duration "$DURATION")
+FPS=$(positive --framerate "$FPS")
+[[ $SIZE =~ ^([0-9]+)x([0-9]+)$ ]] || die -"$EX_USAGE" "--size needs WxH, got '$SIZE'"
+width=$(positive --size "${BASH_REMATCH[1]}")
+height=$(positive --size "${BASH_REMATCH[2]}")
+SIZE=${width}x$height
 
 main

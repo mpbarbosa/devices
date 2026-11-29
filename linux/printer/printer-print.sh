@@ -102,7 +102,11 @@ while (( $# )); do
     case $1 in
         -d|--dest)      [[ ${2:-} ]] || die -"$EX_USAGE" "$1 needs a queue name"; DEST=$2; shift 2 ;;
         -t|--title)     [[ ${2:-} ]] || die -"$EX_USAGE" "$1 needs a title"; TITLE=$2; shift 2 ;;
-        -#|--copies)    [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || die -"$EX_USAGE" "$1 needs a positive number"; COPIES=$2; shift 2 ;;
+        # 10#: read as decimal, since bash takes a leading zero as octal.
+        -#|--copies)    if ! { [[ ${2:-} =~ ^[0-9]+$ ]] && (( 10#$2 > 0 )); }; then
+                            die -"$EX_USAGE" "$1 needs a positive number"
+                        fi
+                        COPIES=$(( 10#$2 )); shift 2 ;;
         -o|--option)    [[ ${2:-} ]] || die -"$EX_USAGE" "$1 needs an option"; OPTS+=("$2"); shift 2 ;;
         -2|--two-sided) OPTS+=(sides=two-sided-long-edge); shift ;;
         -m|--media)     [[ ${2:-} ]] || die -"$EX_USAGE" "$1 needs a media size"; OPTS+=("media=$2"); shift 2 ;;
@@ -130,9 +134,19 @@ queue_records() {
         if state=$(printer_queue_state "$qname"); then
             printf '%s\n' "$qname$DEVICES_FS$quri$DEVICES_FS$state"
         else
-            printf '%s\n' "$qname$DEVICES_FS$quri${DEVICES_FS}unknown${DEVICES_FS}true$DEVICES_FS"
+            printf '%s\n' "$qname$DEVICES_FS$quri${DEVICES_FS}unknown${DEVICES_FS}unknown$DEVICES_FS"
         fi
     done < <(printer_cups_queues)
+}
+
+# How the accepting field reads to a human. "unknown" is kept distinct from
+# both answers: it means lpstat -a could not be asked, not that it said yes.
+accepting_label() {
+    case $1 in
+        true)  printf 'accepting jobs' ;;
+        false) printf 'NOT accepting jobs' ;;
+        *)     printf 'not known whether it accepts jobs' ;;
+    esac
 }
 
 # Why there is nothing to print to. Every cause below leaves lpstat silent
@@ -159,8 +173,8 @@ if (( LIST )); then
         found=1
         : "$qdesc"
         printf '%s\n' "$qname"
-        info "  state      $qstate$([[ $qaccept == true ]] && printf ', accepting jobs' || printf ', NOT accepting jobs')"
-        info "  device     $quri"
+        info "  state      $qstate, $(accepting_label "$qaccept")"
+        info "  device     $(printer_redact_uri "$quri")"
     done < <(queue_records)
     (( found )) || no_queues
     exit "$EX_OK"
@@ -221,11 +235,11 @@ if [[ -z $DEST ]]; then
         if (( live )); then
             err "$live of $count queues are taking jobs, and none is the default: which one?"
         else
-            err "none of the $count queues on this host is taking jobs"
+            err "none of the $count queues on this host is known to be taking jobs"
         fi
         info "pass --dest NAME, or set a default with: lpoptions -d NAME"
         while IFS=$DEVICES_FS read -r qname _ qstate qaccept _; do
-            info "  $qname  ($qstate$([[ $qaccept == true ]] && printf ', accepting' || printf ', not accepting'))"
+            info "  $qname  ($qstate, $(accepting_label "$qaccept"))"
         done < <(queue_records)
         exit "$EX_USAGE"
     fi
@@ -234,12 +248,16 @@ fi
 if have lpstat; then
     if qstate=$(printer_queue_state "$DEST"); then
         IFS=$DEVICES_FS read -r state accepting desc <<<"$qstate"
-        if [[ $accepting != true ]]; then
+        if [[ $accepting == false ]]; then
             err "queue $DEST is not accepting jobs, so this would be refused"
             info "$desc"
             info "let it take jobs again: sudo cupsaccept $DEST"
             exit "$EX_FAIL"
         fi
+        # lpstat -a failed or said neither: carry on, since lp reports a
+        # rejection itself, but do not let the submission read as checked.
+        [[ $accepting == true ]] || \
+            warn "could not confirm that queue $DEST is accepting jobs; submitting anyway"
         # A disabled queue still takes the job and holds it. That is a
         # legitimate thing to want, so this warns and carries on rather
         # than refusing - but it must not be reported as printed.
@@ -314,9 +332,19 @@ for f in "${FILES[@]}"; do
         continue
     fi
 
-    # "request id is NAME-42 (1 file(s))" - the id is all stdout is for.
+    # The id is all stdout is for. lp says "request id is NAME-42 (1 file(s))"
+    # in English and something else in every translation, so the sentence is
+    # not parsed: the id is the one word that is the destination, a dash and
+    # a number, whatever language surrounds it. An instance ("queue/inst")
+    # numbers its jobs under the queue name alone.
     job=''
-    [[ $out =~ request[[:space:]]id[[:space:]]is[[:space:]]+([^[:space:]]+) ]] && job=${BASH_REMATCH[1]}
+    read -r -d '' -a words <<<"$out" || true
+    for word in "${words[@]+"${words[@]}"}"; do
+        if [[ $word == "${DEST%%/*}-"* && ${word#"${DEST%%/*}-"} =~ ^[0-9]+$ ]]; then
+            job=$word
+            break
+        fi
+    done
 
     ok "$(verb send sent) \"$title\" to $DEST${job:+ as job $job}"
     [[ -n $job ]] && printf '%s\n' "$job"

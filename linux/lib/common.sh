@@ -137,11 +137,19 @@ is_mountpoint() {
     return 1
 }
 
+# A path fuser will not mistake for an option. psmisc's fuser does not take
+# "--" as the end of its options - measured with 23.7, it prints its usage and
+# exits 1 - so the usual guard silently turned every call into a miss. A
+# leading dash is defused with "./" instead.
+fuser_path() {
+    [[ $1 == -* ]] && printf './%s' "$1" || printf '%s' "$1"
+}
+
 # Who is holding a mountpoint open, best effort.
 report_blockers() {
     local mp=$1
     if have fuser; then
-        fuser -vm -- "$mp" >&2 2>&1 || true
+        fuser -vm "$(fuser_path "$mp")" >&2 2>&1 || true
     elif have lsof; then
         lsof +D "$mp" >&2 2>&1 || true
     else

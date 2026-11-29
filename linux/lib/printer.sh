@@ -361,18 +361,34 @@ printer_oui_vendor() {
 # page whether or not the client offered to accept it, so without it the
 # regex is matched against a gzip blob, which never matches and makes
 # bash warn about the null bytes it drops on the way out of $(...).
+#
+# And every reply is cut at PRINTER_HTTP_MAX_BYTES *after* decompression.
+# --compressed means a few kilobytes on the wire can inflate to gigabytes,
+# and discovery reaches whatever answers on the network, so an unbounded
+# $(...) is a way for any device to exhaust this host's memory. curl's own
+# --max-filesize bounds the wire size only, which is why head does the
+# bounding; a reply that hits the limit is still matched on its first part,
+# where a product name or a <title> would be.
+PRINTER_HTTP_MAX_BYTES=${PRINTER_HTTP_MAX_BYTES:-262144}
+
+printer_http_get() {
+    local url=$1
+    { curl -sk --compressed -m "$PRINTER_PROBE_TIMEOUT" "$url" 2>/dev/null || true; } |
+        head -c "$PRINTER_HTTP_MAX_BYTES"
+}
+
 printer_http_identity() {
     local ip=$1 scheme body elem
     have curl || return 1
     for scheme in http https; do
-        body=$(curl -sk --compressed -m "$PRINTER_PROBE_TIMEOUT" "$scheme://$ip/DevMgmt/ProductConfigDyn.xml" 2>/dev/null) || body=''
+        body=$(printer_http_get "$scheme://$ip/DevMgmt/ProductConfigDyn.xml") || body=''
         for elem in ProductName MakeAndModel; do
             if [[ $body =~ \<[a-zA-Z:]*$elem\>([^\<]+)\< ]]; then
                 printf '%s' "${BASH_REMATCH[1]}"
                 return 0
             fi
         done
-        body=$(curl -sk --compressed -m "$PRINTER_PROBE_TIMEOUT" "$scheme://$ip/" 2>/dev/null) || body=''
+        body=$(printer_http_get "$scheme://$ip/") || body=''
         if [[ $body =~ \<[Tt][Ii][Tt][Ll][Ee]\>([^\<]+) ]]; then
             body=${BASH_REMATCH[1]}
             body=${body//$'\n'/ }
@@ -495,6 +511,25 @@ printer_cups_default() {
     printf '%s' "$name"
 }
 
+# A device URI fit to show: any user information in its authority is
+# replaced by "***". CUPS stores credentials there for some backends -
+# smb://user:password@server/share, ipp://user:password@host/... - and lpstat
+# -v hands them back verbatim to anyone who asks, so a queue listing that
+# ends up in a terminal log or a bug report would carry the password.
+#
+# Only the authority (between "://" and the next "/") is looked at: an "@"
+# later in the path is part of a queue or resource name, not a credential.
+printer_redact_uri() {
+    local uri=$1 scheme rest authority path
+    [[ $uri == *://* ]] || { printf '%s' "$uri"; return 0; }
+    scheme=${uri%%://*}
+    rest=${uri#*://}
+    authority=${rest%%/*}
+    path=${rest:${#authority}}
+    [[ $authority == *@* ]] && authority="***@${authority##*@}"
+    printf '%s' "$scheme://$authority$path"
+}
+
 # What one queue is doing:  state<FS>accepting<FS>description
 #
 # Two questions, two commands, because the answers are independent and
@@ -504,10 +539,14 @@ printer_cups_default() {
 # is not accepting rejects them outright - so a caller can warn about the
 # first and must refuse the second.
 #
+# accepting is "true" or "false" only when lpstat -a said so, and "unknown"
+# when it failed or answered with neither: a check that did not run must not
+# read as a queue that passed it.
+#
 # Returns 1 when the queue does not exist, which is how an out-of-date
 # queue name is told apart from a printer that is merely idle.
 printer_queue_state() {
-    local name=$1 out desc='' state='' accepting=true
+    local name=$1 out desc='' state='' accepting=unknown
     have lpstat || return 1
     out=$(LC_ALL=C lpstat -p "$name" 2>/dev/null) || return 1
     desc=${out%%$'\n'*}
@@ -517,8 +556,14 @@ printer_queue_state() {
     elif [[ $desc == *disabled* ]]; then
         state=disabled
     fi
-    out=$(LC_ALL=C lpstat -a "$name" 2>/dev/null) || out=''
-    [[ $out == *"not accepting"* ]] && accepting=false
+    if out=$(LC_ALL=C lpstat -a "$name" 2>/dev/null); then
+        # "NAME accepting requests since ..." / "NAME not accepting ..."
+        if [[ $out == *"not accepting"* ]]; then
+            accepting=false
+        elif [[ $out == *"accepting"* ]]; then
+            accepting=true
+        fi
+    fi
     printf '%s\n' "${state:-unknown}$DEVICES_FS$accepting$DEVICES_FS$desc"
 }
 
