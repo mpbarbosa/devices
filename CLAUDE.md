@@ -29,7 +29,7 @@ stated otherwise.
 ## Commands
 
 ```bash
-cd linux && shellcheck -x -S style lib/*.sh kindle/*.sh mpd218/*.sh printer/*.sh audio/*.sh   # lint; must stay clean
+cd linux && shellcheck -x -S style lib/*.sh kindle/*.sh mpd218/*.sh printer/*.sh camera/*.sh audio/*.sh   # lint; must stay clean
 bash -n linux/lib/common.sh                       # syntax-only check of one file
 ./linux/kindle/kindle-mount.sh -n                 # dry run: prints every command instead of running it
 DEVICES_DEBUG=1 ./linux/kindle/kindle-mount.sh    # trace the commands actually executed
@@ -66,6 +66,12 @@ plugged in. Override the seam, and put stub `lsblk`, `udevadm`, `udisksctl`,
 | `PRINTER_SUBNET` | the block swept, instead of asking `ip route` |
 | `PRINTER_OUI_FILE` | the IEEE OUI database read for vendor names |
 | `PRINTER_SCAN_MAX_HOSTS` | the refusal threshold for a sweep |
+| `CAMERA_SYSFS_V4L` | `/sys/class/video4linux` |
+| `CAMERA_DEV_DIR` | `/dev`, where the `video*` nodes are looked for |
+| `CAMERA_APPS`, `CAMERA_APP_ID` | the binaries tried, and the flatpak id |
+| `CAMERA_PROBE_TIMEOUT` | seconds a `v4l2-ctl` format probe may take |
+| `CAMERA_START_GRACE` | seconds a launched app must stay up to count as started |
+| `PRINTER_HTTP_MAX_BYTES` | the cap on an HTTP reply, applied after decompression |
 | `AUDIO_PROC_ASOUND` | `/proc/asound`, whose `pcm` lists the capture devices |
 | `AUDIO_PULSE_SOCKET` | the PulseAudio socket whose clients are counted |
 | `AUDIO_PULSE_SERVERS` | the sound-server process names looked for |
@@ -120,6 +126,37 @@ Three layers, each entry script being a thin argument parser over the libraries:
 - `linux/printer/printer-find.sh` — the search, the identification and the
   diagnostics when nothing is found. Prints a CUPS device URI on stdout and
   never calls `lpadmin`, so adding a queue stays an explicit act.
+- `linux/printer/printer-print.sh` — submits a job through a queue CUPS
+  already has. The queue name is resolved rather than hardcoded (`--dest`,
+  `$PRINTER_DEST`, the CUPS default, the only queue, the only queue that is
+  taking jobs) because CUPS derives it from what the printer advertises and
+  it changes when the printer is renamed, re-added or moved between the
+  cable and the wifi. Prints job ids on stdout. A *disabled* queue holds the
+  job, so that warns; one that is *not accepting* rejects it, so that
+  refuses before submitting. Every `lpstat` read is wrapped in `LC_ALL=C`:
+  the rows it parses ("device for NAME: URI", "is idle", "not accepting")
+  are translated strings, and this host runs in pt_BR.
+- `linux/lib/camera.sh` — all webcam knowledge, and the only place that knows
+  about V4L2 capture capabilities, UVC metadata nodes or pixel formats. Pure
+  detection: it prints records and never opens the camera.
+- `linux/camera/camera-open.sh` — opens GNOME Camera, after checking there is
+  a camera for it to show. The app takes no device argument (it gets its list
+  from PipeWire through the `org.freedesktop.portal.Camera` portal), so the
+  script cannot aim it at a node; what it does instead is tell the failures
+  apart — app missing, no graphical session, no capture node, node not
+  readable by this user, portal absent or without its Camera interface — and
+  print the app's pid on stdout. That pid is checked, not assumed: the launch
+  is watched for a moment, a launch that exits at once is a failure, and one
+  that hands over to an instance already open reports that instance's pid.
+  `--list` needs no app installed.
+  Detached by default, since closing the terminal should not take the window
+  with it; `--wait` keeps it in the foreground.
+- `linux/camera/camera-record.sh` — records straight to a file with ffmpeg,
+  bypassing the GUI, so it works over ssh with no desktop. Resolves the node
+  rather than hardcoding `/dev/video0` (see below), refuses to overwrite an
+  existing recording without `--force` because a take is not reproducible,
+  and prints the path written on stdout. `--duration` bounds the recording;
+  without it, it runs until stopped.
 - `linux/lib/audio.sh` — all microphone and sound-server knowledge, and the
   only place that knows about `/proc/asound/pcm`, `wpctl` output or Chromium
   audio services. Pure detection: it never changes a volume, a default
@@ -203,6 +240,72 @@ Two details that only live hardware reveals, both already handled:
   `_printer._tcp` on **port 0**, meaning "this exists but do not print to
   it here"; those records are dropped.
 
+### One webcam, four device nodes, and only one of them is the camera
+
+The fact that makes camera detection worth a library at all. Measured on the
+internal Integrated Webcam FHD (vendor `0bda`, product `5586` — one serial
+across all four nodes):
+
+| node | `ID_V4L_CAPABILITIES` | formats | what it is |
+| --- | --- | --- | --- |
+| `/dev/video0` | `:capture:` | MJPG, YUYV | the camera |
+| `/dev/video1` | `:` | none | UVC metadata |
+| `/dev/video2` | `:capture:` | GREY only | infrared sensor |
+| `/dev/video3` | `:` | none | UVC metadata |
+
+Two separate traps live in that table, and both have bitten this code:
+
+- **The metadata nodes do not capture.** UVC registers a second node per
+  stream for per-frame metadata; opening it yields no image. udev labels
+  them — `ID_V4L_CAPABILITIES` is `:capture:` for a real capture node and a
+  bare `:` for metadata — which is what `camera_capture_nodes` filters on.
+  Without udev, sysfs still tells them apart: each stream's capture node has
+  `index` 0 and its metadata node `index` 1, which `camera_node_may_capture`
+  reads. The numbering interleaves, so "the lowest `/dev/video*`" is right
+  here only by luck and `video1` is wrong on every such webcam.
+- **The infrared sensor is a capture node too**, correctly so, and *no udev
+  property tells it from the colour camera*. It is the face-recognition
+  camera, it offers `GREY` and nothing else, and software that opens it shows
+  a dim grey picture indistinguishable from broken hardware. The two differ
+  only in the pixel formats they enumerate, which takes a `VIDIOC_ENUM_FMT`
+  ioctl bash cannot make. So `camera_node_kind` asks `v4l2-ctl` (package
+  `v4l-utils`, bounded by a timeout) when it is installed and reports
+  `colour` or `ir`; without it, every capture node is `unknown`. Callers can
+  therefore tell a measurement from an inference. What is left to infer from
+  is USB interface order — the primary stream comes first (`:1.0` before
+  `:1.2`) — so `camera_capture_nodes` emits records in that order, and
+  `camera-open.sh --list` labels the first unmeasured node of a unit "colour
+  camera, most likely" and later ones "infrared sensor, most likely". The
+  kind field itself never says `ir` on that basis: an earlier version did,
+  which was a claim about the formats made without reading them.
+
+Preference across the three kinds is `colour`, then `unknown`, then `ir`, and
+it **cannot** be a sort on the kind field: `ir` sorts before `unknown`
+alphabetically, which once put the infrared sensor at the head of
+`camera-open.sh --list` and so at the head of the ffmpeg pipeline its own help
+recommends. `ranked_capture_nodes` makes the rank explicit for that reason.
+
+Two further facts measured on this host, both of which `camera-record.sh`
+depends on:
+
+- **ffmpeg exits 255 when a capture is interrupted, and the file is fine.**
+  SIGINT finalises the output properly — a run cut off at 0.6s produced valid,
+  playable H.264 — but under `set -e` that non-zero status aborts the script
+  before it can report, so an ordinary Ctrl-C looks like a failure. 255 and
+  130 are therefore treated as a normal stop when no `--duration` was given.
+  Beware measuring this through a pipeline: `tail`'s status reads 0 and
+  `timeout`'s reads 124, so it takes `timeout --preserve-status` or a direct
+  signal to see ffmpeg's own code.
+- **While GNOME Camera shows a picture, PipeWire holds `/dev/video0`**, and a
+  second capture fails with "Device or resource busy" — measured with both
+  running, and with raw ffmpeg as well as `camera-record.sh`. So the holder
+  `fuser` names is `pipewire`, which is not the thing to stop;
+  `camera-record.sh` names the app streaming through it instead
+  (`camera_pipewire_video_clients`, from `wpctl status`) and exits `EX_BUSY`.
+  Idle, nothing holds the node. This file once said the opposite, on the
+  evidence of the broken `fuser --` call described under the conventions
+  below, which could not have seen any holder at all.
+
 ### A browser that sees no microphone on a host that has one
 
 Chromium — and so Chrome, the Chromium snap and every Electron app — keeps
@@ -270,6 +373,16 @@ stopped; a stub `ps` that answers a large `etimes` for its pid exercises the
   degrade with an explanation rather than failing — `udisksctl`, `gio`,
   `fusermount3`, `fuser`/`lsof` and the MTP helpers are all treated this way.
 - Unmount paths always `sync_disks` first.
+- **Never pass `--` to `fuser`.** psmisc's `fuser` (23.7 here) does not take it
+  as the end of options: it prints its usage and exits 1, which a caller
+  reads as "nothing holds this". Every `fuser` call in the suite was broken
+  that way and reported no holder for anything, which went unnoticed because
+  "no holder" is also the usual answer. Use `fuser_path` from `common.sh`,
+  which defuses a leading dash with `./` instead.
+- **A command that refuses must also fail.** ffmpeg's `-n` (never overwrite)
+  exits 0 when it finds the file already there and writes nothing, so a
+  caller checking the exit status reports a recording that was never made.
+  Check the effect, not only the status.
 
 ### Adding another device
 
