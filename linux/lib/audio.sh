@@ -92,6 +92,43 @@ audio_default_source() {
         "$vol" "$DEVICES_FS" "$muted"
 }
 
+# The arguments of a process, one per line.
+#
+# /proc/PID/cmdline is NUL-separated, one argument per field - except that
+# a process may rewrite the memory the kernel reads it from, and Chromium
+# does. Measured here on Google Chrome 2948932 and on an Electron app
+# (claude-desktop): every argument of a Chromium utility process arrives in
+# a SINGLE field, joined by spaces, with no NUL between them. Splitting
+# such a cmdline on NUL yields one long field that equals neither marker,
+# so a field-by-field test matches no real browser at all - which is how
+# mic-check.sh came to report "no audio service running" about a Chrome
+# audio service that was alive and broken at that moment.
+#
+# So: NUL fields when the kernel gives more than one, and otherwise the
+# words of the single field. That keeps the guard the comment above
+# describes. A shell does not rewrite its cmdline, so `zsh -c '<script>'`
+# always arrives as three NUL fields and takes the strict path, where the
+# script stays one argument and matches nothing. Only a process that has
+# flattened its own cmdline reaches the word-splitting path, and to pass
+# it must carry both markers there as whole space-separated words.
+#
+# `read -d ''` rather than `mapfile -d ''`, which needs bash 4.4; the floor
+# here is 4.2.
+audio_cmdline_args() {
+    local pid=$1 arg
+    local -a args=()
+    while IFS= read -r -d '' arg; do
+        args+=("$arg")
+    done < "/proc/$pid/cmdline" 2>/dev/null || true
+    if (( ${#args[@]} == 1 )) && [[ ${args[0]} == *[[:space:]]* ]]; then
+        # Rewritten cmdline: recover the arguments as whitespace-separated
+        # words. read -a splits on IFS and does not glob.
+        read -r -a args <<<"${args[0]}"
+    fi
+    (( ${#args[@]} )) || return 1
+    printf '%s\n' "${args[@]}"
+}
+
 # Chromium audio services belonging to this user, one record each:
 #   pid  program  age-in-seconds
 # The program is the executable's name (chrome for both Google Chrome and
@@ -107,18 +144,18 @@ audio_default_source() {
 # substrings, and its --fix killed exactly such a shell. So each candidate
 # must carry --type=utility and the marker as two whole arguments of its
 # own, which a shell's `-c` script, being one argument, never does.
+# See audio_cmdline_args for why "argument" is not simply a NUL-separated
+# field: the browsers this is aimed at do not write their cmdline that way.
 audio_services() {
     local pid prog age arg is_utility is_audio
     while read -r pid; do
         [[ -n $pid ]] || continue
         [[ -r /proc/$pid/cmdline ]] || continue
         is_utility=0 is_audio=0
-        # NUL-separated, one argument per field. `read -d ''` rather than
-        # `mapfile -d ''`, which needs bash 4.4; the floor here is 4.2.
-        while IFS= read -r -d '' arg; do
+        while IFS= read -r arg; do
             [[ $arg == --type=utility ]] && is_utility=1
             [[ $arg == "$AUDIO_SERVICE_ARG" ]] && is_audio=1
-        done < "/proc/$pid/cmdline" 2>/dev/null || true
+        done < <(audio_cmdline_args "$pid")
         (( is_utility && is_audio )) || continue
         prog=$(cat "/proc/$pid/comm" 2>/dev/null) || prog='?'
         age=$(ps -o etimes= -p "$pid" 2>/dev/null | tr -d ' ') || age=''
