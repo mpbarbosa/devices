@@ -76,6 +76,10 @@ plugged in. Override the seam, and put stub `lsblk`, `udevadm`, `udisksctl`,
 | `AUDIO_PULSE_SOCKET` | the PulseAudio socket whose clients are counted |
 | `AUDIO_PULSE_SERVERS` | the sound-server process names looked for |
 | `AUDIO_SERVICE_ARG` | the whole argument that marks a browser audio service |
+| `AUDIO_GATE_PROC_ASOUND`, `AUDIO_GATE_CARD`, `AUDIO_GATE_PCM` | `/proc/asound`, the card number and the playback PCM the gate watches |
+| `AUDIO_GATE_PROC` | `/proc`, where the gate reads other processes |
+| `AUDIO_GATE_SERVERS` | the whole process names that count as a sound server |
+| `AUDIO_GATE_TIMEOUT`, `AUDIO_GATE_INTERVAL` | how long the gate waits, and how often it looks |
 
 ```bash
 PATH="$STUBS:$PATH" DEVICES_MOUNTS="$FIXTURE/mounts" \
@@ -100,6 +104,19 @@ at a real listening socket, which tests the live code path.
 ```bash
 python3 -c "import socket,time; s=socket.socket(); s.bind(('127.0.0.1',9100)); s.listen(1); time.sleep(30)" &
 ./linux/printer/printer-find.sh -S 127.0.0.1/32 -p 9100 -a
+```
+
+The card gate takes no stubs at all: its two predicates are a process list
+and a `/proc/asound` status file, so both paths are reachable live. Point
+`AUDIO_GATE_SERVERS` at a process owned by someone else to exercise the
+foreign-sound-server branch without another user to hand, and hold the PCM
+with `aplay` reading zeros (silence) to exercise the other.
+
+```bash
+AUDIO_GATE_SERVERS=systemd ./linux/audio/audio-card-gate.sh -n   # root's pid 1 stands in for the greeter
+AUDIO_GATE_SERVERS=bash ./linux/audio/audio-card-gate.sh -n      # our own uid: must NOT block
+aplay -D hw:0,0 -f dat -t raw -d 6 /dev/zero >/dev/null 2>&1 &
+./linux/audio/audio-card-gate.sh                                 # waits ~6s, then "clear to probe"
 ```
 
 Preserve these seams when touching detection code — hardcoding `/proc` or
@@ -166,6 +183,13 @@ Three layers, each entry script being a thin argument parser over the libraries:
   service and does nothing else; volumes and defaults are reported with the
   `wpctl` command that would change them, never changed. Prints the default
   source's node name on stdout.
+- `linux/audio/audio-card-gate.sh` — waits until nothing else can be probing
+  the sound card, then exits, so this session's WirePlumber gets a complete
+  picture of it. Pure waiting: it opens no PCM, changes no setting and starts
+  no service. Meant as an `ExecStartPre` on `wireplumber.service`; see "A
+  sound card that comes up with no speakers" below for why it exists. It
+  prints the seconds waited on stdout, and a timeout is `EX_BUSY` and
+  deliberately ignorable — late sound beats no sound.
 - `linux/lib/mpd218.sh` — all MPD218 knowledge. Detects the device in two
   namespaces: the raw ALSA port (`hw:1,0,0`, what `amidi` needs for sysex) and
   the sequencer address (`20:0`, what `aconnect` needs). Pure detection.
@@ -391,6 +415,147 @@ AUDIO_SERVICE_ARG=$AUDIO_SERVICE_ARG ./linux/audio/mic-check.sh --fix
 A fresh `python3` holds no PulseAudio connection, so it is reported stale and
 stopped; a stub `ps` that answers a large `etimes` for its pid exercises the
 "started before the restart" line.
+
+### A sound card that comes up with no speakers, and the 10 ms race behind it
+
+The host boots, the microphone works, and nothing can play: the card sits on
+`input:analog-stereo` and the only sink is `Dummy Output` — or, with a monitor
+plugged in, an HDMI sink nobody asked for. `systemctl --user restart pipewire
+pipewire-pulse wireplumber` cures it every time and nothing else does. It bit
+on 2026-11-23, 11-26 and 11-30, and two plausible fixes were applied in between
+that could not have worked. All of the below is measured on tatooine with
+pipewire 1.6.2 and WirePlumber 0.5.
+
+**The analog output profile is not chosen badly — it is not there at all.** The
+broken card enumerates `off`, the HDMI profiles, `input:analog-stereo` and
+`pro-audio`, and `output:analog-stereo` and
+`output:analog-stereo+input:analog-stereo` are **absent from `EnumProfile`**.
+That is the one reading that tells this failure from every other sound problem,
+and it rules out profile-selection policy entirely: there was nothing to
+select. So diagnose with `pw-dump` and look for the profile, never for the
+sink's name — what you fall back to depends on what else is plugged in, and on
+one of the test boots here HDMI-A-1 was connected and the fallback was an HDMI
+sink rather than `Dummy Output`.
+
+**At the default log level the probe says nothing.** `journalctl --user -u
+wireplumber` across a broken boot held one unrelated `DmaBufAllocator` error
+and no mention of the card. `Environment=WIREPLUMBER_DEBUG=D` as a drop-in on
+the unit is what makes it visible, and the lines that matter are few:
+
+```
+spa.alsa [alsa-udev.c:723:check_access]: /dev/snd/pcmC0D0p accessible:1
+spa.alsa [alsa-udev.c:373:check_pcm_device_availability]: card 0 has 6 PCM device(s)
+spa.alsa [alsa-udev.c:437:...]: card 0 pcm device pcm0c free
+spa.alsa [alsa-udev.c:432:...]: card 0 pcm device pcm0p busy
+spa.alsa [alsa-udev.c:744:process_card]: ALSA card 0 unavailable (Device or resource busy): wait for it
+```
+
+That check runs **before** the card is created, and the two outcomes are not
+alike:
+
+- **A holder PipeWire can see is harmless.** Hold `hw:0,0` playback and restart
+  WirePlumber: no ALSA device appears at all, only `Dummy Output`, and it stays
+  that way for at least 90 s. Release the holder and the card appears *by
+  itself* within 4 s, on the right profile, with the right default sink — the
+  monitor keeps an inotify watch on `/dev/snd` and retries. No restart needed.
+- **A holder it cannot see is fatal and permanent.** If the card is created
+  while that PCM is busy, the ACP probe cannot open the analog-output mapping,
+  and ACP drops **every profile containing it**. The card is then capture-only
+  for the life of the process. It never re-probes, so long after the holder is
+  gone `pcm0p` reads `closed`, nothing holds anything under `/dev/snd`, and
+  there is still no sink. That is why the broken state carries no clue about
+  its own cause — and why only a restart cures it.
+
+The window is between that availability check and the ACP probe's
+`snd_pcm_open`, which is why the failure is intermittent rather than constant.
+`alsa.udev.expose-busy = true` in `monitor.alsa.properties` widens it to
+certainty, which is the only practical way to test any of this; it is a test
+harness, never a setting to leave behind.
+
+**The holder is the login greeter, and it is not the user you think.** GDM's
+greeter runs its own `pipewire`, `pipewire-pulse`, `wireplumber` *and*
+`filter-chain` as the systemd DynamicUser **`gdm-greeter`, uid 60578** —
+`getent passwd gdm-greeter` returns nothing at all, and `gdm` is a different
+account (uid 128) whose home `/var/lib/gdm3` the greeter's user manager does
+not read. Measured on three boots: the greeter's audio units and ours start
+within **10–50 ms** of each other and probe the same card, and the greeter's
+stack then lives about 20 s, until login. With user linger on, ours is already
+there waiting.
+
+Two fixes were in place for eleven days and neither could ever have fired, both
+for the same reason:
+
+- a drop-in looping on `pgrep -u gdm -x "pipewire|wireplumber"`, which matches
+  uid 128 and so never the greeter; its `ExecStartPre` exited `status=0`
+  immediately, and
+- `/dev/null` masks under `/var/lib/gdm3/.config/systemd/user/`, dated
+  2026-11-19, with the greeter's units starting anyway at the 11-26 boot.
+
+Do not take "no greeter pipewire is running" as a refutation: the greeter is
+gone ~20 s after boot, so a reading taken later says nothing. The 11-30
+reading that seemed to clear the greeter was taken four days after the boot
+that did the damage — `who -b` and a `wireplumber.service` with no restart in
+between show the host had been broken since 11-26 and was merely *noticed* on
+11-30. The microphone working throughout is what hides it for days.
+
+**Also ruled out, with evidence, so as not to be re-guessed:** device-node
+permissions (mpb is in group `audio` and `/dev/snd/*` is `0660 root:audio`, so
+a pre-login PipeWire opens the card fine — `check_access` logs
+`accessible:1`); a bad saved profile
+(`~/.local/state/wireplumber/default-profile` holds the *correct* one and is
+untouched since 11-23); suspend/resume (no codec or card event in the kernel
+log across any of dozens of s2idle cycles); and a half-built card
+(`/proc/asound/pcm` lists all six PCMs, and `pcm0c` and `pcm0p` come from the
+same codec, so one cannot appear without the other). Device reservation cannot
+arbitrate this either: `monitor.alsa.reserve-device` is `disabled` in
+`/usr/share/wireplumber/wireplumber.conf`, and it is per-session-bus anyway, so
+it would not cross users.
+
+**The fix is to keep the two probes apart**, which needs no root:
+`linux/audio/audio-card-gate.sh` as an `ExecStartPre` on
+`wireplumber.service`, waiting while a sound server belonging to *another uid*
+is alive or the playback PCM is held.
+
+```
+[Service]
+ExecStartPre=-%h/.local/bin/audio-card-gate.sh
+TimeoutStartSec=180
+```
+
+Three details in that script are the whole of it. It matches process names
+**whole**, from `/proc/PID/comm`, never with `pgrep -f` — the same substring
+trap that `mic-check.sh` documents. It **skips our own uid**, or a restart
+would sit waiting for the pipewire it is being restarted alongside. And it
+keys on **uid, not user name**, which is what the two earlier attempts got
+wrong. The leading `-` matters: a timeout, or a gate that is missing
+altogether, must not cost the user sound. Measured — point the symlink at
+nothing and WirePlumber still starts (`Unable to locate executable`), card
+intact; the protection is lost, the speakers are not.
+
+Verified as a controlled pair of real boots rather than by hoping for a bad
+one, since most boots win the race anyway:
+
+| boot | harness | gate | result |
+| --- | --- | --- | --- |
+| A | holder + `expose-busy` | no | **broken**: 23 profiles, no `output:analog-stereo`, active `output:hdmi-stereo+input:analog-stereo`, `NRestarts=0` |
+| B | holder + `expose-busy` | yes | healthy: 25 profiles, active `output:analog-stereo+input:analog-stereo`, speakers default |
+| C | none | yes | healthy, ordinary boot |
+
+On boot B the gate held the probe for 25 s and let it through 24 ms after the
+PCM went free. On boot C — no harness at all — it logged what it was waiting
+for, which is the confirmation of the whole story:
+
+```
+audio-card-gate.sh: holding off the card probe, waiting for:
+  sound server of uid 60578: pipewire (pid 3012) /usr/bin/pipewire
+  sound server of uid 60578: pipewire (pid 3016) /usr/bin/pipewire -c filter-chain.conf
+  sound server of uid 60578: pipewire-pulse (pid 3026) /usr/bin/pipewire-pulse
+  sound server of uid 60578: wireplumber (pid 3080) /usr/bin/wireplumber
+audio-card-gate.sh: card 0 clear to probe after 19s
+```
+
+Those four lines cost nothing and go to the journal on every boot, so if this
+ever recurs, the first thing to read is what the gate said it was waiting for.
 
 ### Conventions that cross files
 
