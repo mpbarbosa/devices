@@ -339,7 +339,47 @@ version filtered on substrings, and its `--fix` killed the shell running its
 own test. `audio_services` therefore reads `/proc/PID/cmdline` field by field
 (`read -d ''`, not `mapfile -d ''`, which needs bash 4.4) and requires
 `--type=utility` and the marker as two arguments of their own; a `-c` script
-is one argument and never qualifies. To exercise `--fix` without touching a
+is one argument and never qualifies.
+
+**But a Chromium process does not write its cmdline the way the kernel
+documents it.** Chromium rewrites the memory `/proc/PID/cmdline` is read
+from, and the whole command line arrives as **one** space-joined field with
+no NUL between the arguments — measured on both Google Chrome and an
+Electron app (claude-desktop), one NUL-separated field each. A
+field-by-field exact match therefore matched no real browser at all:
+`mic-check.sh` reported "no audio service running" about a Chrome audio
+service that was alive and broken at that moment, which is the one case the
+script exists to catch. `audio_cmdline_args` now takes the NUL fields when
+the kernel gives more than one and the words of the single field otherwise.
+That split is what keeps both properties: a shell never rewrites its
+cmdline, so `zsh -c '<script>'` always arrives as three or more fields and
+takes the strict path where the script stays one argument, while only a
+process that has flattened its own cmdline is word-split.
+
+So a `python3` fake exercises the strict path only — it is honestly
+NUL-separated, which is why the recipe below passed while every real browser
+slipped through. A faithful Chromium-shaped fake needs argv flattened into a
+single field, which `exec -a` gives when the command takes no arguments:
+
+```bash
+mkfifo /tmp/f
+TITLE="/opt/google/chrome/chrome --type=utility --utility-sub-type=mic-check-test --lang=en-US"
+setsid bash -c 'exec -a "$1" cat' _ "$TITLE" < /tmp/f &   # one NUL field
+exec 9>/tmp/f                                             # keep cat blocked
+```
+
+Check the shape before trusting a fixture —
+`python3 -c "print(len(open('/proc/PID/cmdline','rb').read().rstrip(b'\0').split(b'\0')))"`
+— because `exec -a "$TITLE" sleep 40` leaves **two** fields and so takes the
+strict path, testing the opposite of what it looks like.
+
+**Never clean these fakes up with `pkill -f` on the marker, and never
+pattern-match pids without excluding your own ancestry.** `pgrep` omits
+itself but not its parents, so the kill lands on the shell running the test
+— or on the agent session's shell two levels up, which then dies with status
+144. Kill the fakes by the pid `$!` gave you.
+
+To exercise `--fix` without touching a
 real browser, give the fake service its own marker:
 
 ```bash
